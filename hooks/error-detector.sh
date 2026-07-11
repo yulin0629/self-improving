@@ -14,7 +14,13 @@ extract_field() {
   if command -v jq >/dev/null 2>&1; then
     echo "$INPUT" | jq -r ".$field // empty" 2>/dev/null || echo ""
   else
-    python3 -c "import sys,json; d=json.loads(sys.stdin.read()); v=d.get('$field',''); print(v if isinstance(v,str) else json.dumps(v))" <<< "$INPUT" 2>/dev/null || echo ""
+    python3 -c "
+import sys, json
+d = json.loads(sys.stdin.read())
+for key in '$field'.split('.'):
+    d = d.get(key, '') if isinstance(d, dict) else ''
+print(d if isinstance(d, str) else json.dumps(d))
+" <<< "$INPUT" 2>/dev/null || echo ""
   fi
 }
 
@@ -51,7 +57,35 @@ if [ "$HOOK_EVENT" = "PostToolUseFailure" ]; then
 fi
 
 # --- PostToolUse path: check for error patterns in tool_response ---
+# NOTE: PostToolUse only fires when the Bash tool itself succeeded (real
+# command failures go through PostToolUseFailure above). This branch exists
+# to catch errors buried in output of a *successful* pipeline (e.g. `cmd |
+# tee log`). Because it's a plain substring match, it must not run against
+# commands whose entire purpose is to print file/text content (cat, grep,
+# find, ...) -- their output is someone else's text, not diagnostic output
+# about this command's own execution, and will false-positive on any file
+# that happens to mention these phrases (this script's own PATTERNS list
+# included).
 if [ "$HOOK_EVENT" = "PostToolUse" ]; then
+  COMMAND=$(extract_field "tool_input.command")
+  # First whitespace-separated token, skipping leading VAR=val assignments.
+  LEAD_CMD=$(awk '{for (i=1;i<=NF;i++) if ($i !~ /^[A-Za-z_][A-Za-z0-9_]*=/) {print $i; exit}}' <<< "$COMMAND")
+  LEAD_CMD=$(basename "${LEAD_CMD:-}" 2>/dev/null || echo "$LEAD_CMD")
+  case "$LEAD_CMD" in
+    cat|bat|less|more|head|tail|grep|egrep|fgrep|rg|find|sed|awk|echo|printf|jq|strings|xxd|hexdump)
+      exit 0
+      ;;
+  esac
+  # git subcommands that print historical/repo text (commit messages, diffs)
+  # rather than diagnostic output about this invocation's own execution.
+  # Whole-word match anywhere in the command line rather than positional
+  # arg parsing: git accepts value-taking global flags before the
+  # subcommand (e.g. `git -C <path> log ...`), which positional parsing
+  # would misidentify by picking up the flag's argument as the subcommand.
+  if [ "$LEAD_CMD" = "git" ] && echo "$COMMAND" | grep -qE '(^|[[:space:]])(log|show|diff|blame|reflog|cat-file)([[:space:]]|$)'; then
+    exit 0
+  fi
+
   # Extract tool_response as string for pattern matching
   RESPONSE=""
   if command -v jq >/dev/null 2>&1; then
