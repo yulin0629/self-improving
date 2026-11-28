@@ -1,3 +1,5 @@
+@AGENTS.md
+
 # self-improving Plugin
 
 Claude Code plugin：自動 error detection + recurrence tracking + session-reflect。
